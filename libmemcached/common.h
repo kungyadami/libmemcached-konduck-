@@ -71,6 +71,7 @@ typedef enum {
     SET_REQ_TAG = 200,
     GET_REQ_TAG = 300,
     END_REQ_TAG = 400,
+    EVICT_REQ_TAG = 203
 } client_bin_req_tag_t;
 
 typedef enum {
@@ -97,6 +98,7 @@ typedef struct { //client_bin_get_req_t는
     uint32_t hv;
     char key[64]; //실제 키 길이
     char value[64]; //실제 키 길이
+        int client_rank;
 } client_bin_set_req_t;
 
 typedef struct {
@@ -111,6 +113,11 @@ typedef struct {
     char key[64];
     char value[64];
 } client_bin_get_resp_t;
+
+typedef struct {
+    uint16_t key_len;
+    char key[64];
+} evict_req_t;
 
 static int mpi_rank_env_int(const char *env_name, int default_value){
     const char *name = getenv(env_name); //SERVER/DPU/CLIENT

@@ -267,7 +267,9 @@ static memcached_return_t memcached_send_ascii(Memcached *ptr,        //memcache
   //****************************  내가 최적화를 위해 추가한 부분 *********************************************** */
   #if ENABLE_MPI_FUNCTIONS
     if (verb == SET_OP) {
+      int rank;
       target_server = ptr->target_rank;
+      MPI_Comm_rank(MPI_COMM_WORLD, &rank);
       //printf("target_rank : %d\n", ptr->target_rank);
       client_bin_set_req_t req;
       memset(&req, 0, sizeof(req));
@@ -282,6 +284,8 @@ static memcached_return_t memcached_send_ascii(Memcached *ptr,        //memcache
       req.key_len = (uint16_t)key_length;
       req.value_len = (uint16_t)value_length;
       req.flag = (uint16_t)flags;
+      req.hv = libhashkit_murmur3(key, key_length);
+      req.client_rank = rank;
 
       memcpy(req.key, key, key_length);
       memcpy(req.value, value, value_length);

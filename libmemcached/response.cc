@@ -45,6 +45,13 @@
 extern "C" void measure_latency_end(int source_rank);
 extern "C" void measure_latency_start(void);
 
+//DPU LRU Eviction으로 인한 Client측의 Lookup table 삭제 처리가 필요
+static void (*evict_handler)(const char *, size_t) = NULL;
+
+extern "C" LIBMEMCACHED_API void memcached_set_evict_handler( void (*handler)(const char *, size_t)) {
+    evict_handler = handler;
+}
+
 static memcached_return_t textual_value_fetch(memcached_instance_st* instance,
                                               char *buffer,
                                               memcached_result_st *result)
@@ -338,7 +345,7 @@ size_t total_read;
   MPI_Status *status= NULL;
 
   //MPI_Probe로 메세지 받기 시작
-  if (instance->read_buffer_length == 0){
+while (instance->read_buffer_length == 0){
     MPI_Probe(MPI_ANY_SOURCE, MPI_ANY_TAG, MPI_COMM_WORLD, &mpi_status);
     if (mpi_status.MPI_TAG == GET_RESP_TAG) {
         //printf("MPI_Probe, mpi_status.MPI_TAG : %d\n", mpi_status.MPI_TAG);
@@ -349,7 +356,27 @@ size_t total_read;
       return set_binary_set_response_fetch(instance, &mpi_status);
     }
 
+if(mpi_status.MPI_TAG == EVICT_REQ_TAG) {
+        evict_req_t resp;
+        int count = 0;
+
+        //앞전에 textual_read_one_response에서 MPI_Probe 후 여기서 마저 Recv 진행
+        MPI_Get_count(&mpi_status, MPI_BYTE, &count);
+
+        int err = MPI_Recv(&resp, sizeof(resp), MPI_BYTE, mpi_status.MPI_SOURCE, mpi_status.MPI_TAG, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+
+        if (resp.key_len == 0 || resp.key_len > sizeof(resp.key)) {
+            return MEMCACHED_PROTOCOL_ERROR;
+        }
+
+        if (evict_handler != NULL) {
+          evict_handler(resp.key, resp.key_len);
+        }
+        continue;
+    }
+
     status= &mpi_status;
+    break;
   }
 
   //printf("server에게 받을듯, memcached_io_readline_with_status\n");
