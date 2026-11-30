@@ -50,6 +50,9 @@
 #define ENABLE_MPI_FUNCTIONS 1
 #define ENABLE_PRINT 0
 extern int target_server;
+#if ENABLE_MPI_FUNCTIONS
+int memcached_cached_client_rank(void);
+#endif
 /****************** DPU와의 구조체 통신을 위한 변수 ********************* */
 
 #define BIN_VALUE 1 //VALUE key ~ 라는 형태로 응답이 왔을 때, client_bin_get_resp_t 의 result 변수가 BIN_VALUE면 성공
@@ -71,7 +74,8 @@ typedef enum {
     SET_REQ_TAG = 200,
     GET_REQ_TAG = 300,
     END_REQ_TAG = 400,
-    EVICT_REQ_TAG = 203
+    EVICT_REQ_TAG = 203,
+    CACHE_BATCH_NOTICE_TAG = 204
 } client_bin_req_tag_t;
 
 typedef enum {
@@ -87,7 +91,7 @@ typedef struct { //client_bin_get_req_t는
     uint32_t hv; //이거는 MurmurHash를 DPU에서 수행중인데, 이게 오버헤드가 혹시나 될까해서 그냥 클라이언트가 처리하기로
     int client_rank;
     uint64_t request_index;
-    char key[64]; //실제 키 길이
+    char key[256]; //실제 키 길이
 } client_bin_get_req_t;
 
 typedef struct { //client_bin_get_req_t는 
@@ -96,8 +100,8 @@ typedef struct { //client_bin_get_req_t는
     uint16_t value_len;
     uint16_t flag; //구조체 정렬을 맞추거나 flag가 필요할 경우 만들어둔 공간
     uint32_t hv;
-    char key[64]; //실제 키 길이
-    char value[64]; //실제 키 길이
+    char key[256]; //실제 키 길이
+    char value[256]; //실제 키 길이
         int client_rank;
 } client_bin_set_req_t;
 
@@ -110,40 +114,18 @@ typedef struct {
     uint16_t key_len;    
     uint16_t value_len;
     uint16_t flag; //구조체 정렬을 맞추거나 flag가 필요할 경우 만들어둔 공간
-    char key[64];
-    char value[64];
+    char key[256];
+    char value[256];
 } client_bin_get_resp_t;
 
 typedef struct {
     uint16_t key_len;
-    char key[64];
+    char key[256];
 } evict_req_t;
 
-static int mpi_rank_env_int(const char *env_name, int default_value){
-    const char *name = getenv(env_name); //SERVER/DPU/CLIENT
-
-    if(name == NULL || name[0] == '\0'){
-        return default_value;
-    }
-
-    int parsed = atoi(name);
-    
-    if (parsed <= 0) {
-        return default_value;
-    }
-    
-    return parsed;
-}
-
-//현재 DPU_Cache를 담당하는 rank 개수 반환
-static inline int dpu_rank_count(void) {
-  return mpi_rank_env_int("DPU_COUNT", 1);
-}
-
-//현재 Memcached server를 담당하는 rank 개수 반환
-static inline int server_rank_count(void) {
-  return mpi_rank_env_int("SERVER_COUNT", 1);
-}
+extern int dpu_size;
+extern int server_size;
+extern int client_size;
 
 
 

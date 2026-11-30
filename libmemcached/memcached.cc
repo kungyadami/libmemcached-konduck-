@@ -40,8 +40,53 @@
 #include <libmemcached/options.hpp>
 #include <libmemcached/virtual_bucket.h>
 
+int dpu_size= 1;
+int server_size= 1;
+int client_size= 4;
+
+static int mpi_rank_env_int(const char *name, int default_value)
+{
+  const char *value= getenv(name);
+  int parsed= value ? atoi(value) : 0;
+  return parsed > 0 ? parsed : default_value;
+}
+
+static void initialize_rank_counts(void)
+{
+  static const bool initialized= []() {
+    dpu_size= mpi_rank_env_int("DPU_COUNT", 1);
+    server_size= mpi_rank_env_int("SERVER_COUNT", 1);
+    client_size= mpi_rank_env_int("CLIENT_COUNT", 4);
+    return true;
+  }();
+  (void)initialized;
+}
+
+#if ENABLE_MPI_FUNCTIONS
+#include <mpi.h>
+
+int memcached_cached_client_rank(void)
+{
+  static const int rank= []() {
+    int value;
+    int error= MPI_Comm_rank(MPI_COMM_WORLD, &value);
+    if (error != MPI_SUCCESS) MPI_Abort(MPI_COMM_WORLD, error);
+    return value;
+  }();
+  return rank;
+}
+#endif
+
 static inline bool _memcached_init(Memcached *self)
 {
+  initialize_rank_counts();
+#if ENABLE_MPI_FUNCTIONS
+  int mpi_initialized= 0;
+  MPI_Initialized(&mpi_initialized);
+  if (mpi_initialized) {
+    memcached_cached_client_rank();
+  }
+#endif
   self->state.is_purging= false;
   self->state.is_processing_input= false;
   self->state.is_time_for_rebuild= false;

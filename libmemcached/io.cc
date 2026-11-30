@@ -59,6 +59,29 @@ static bool measure_time_active= false;
 static struct timespec wait_start;
 static int expected_response_rank= -1;
 
+enum { GET_SEND, GET_PROBE, GET_BATCH, GET_INVALIDATE, GET_RECV, GET_PHASES };
+static struct timespec get_phase_start;
+static unsigned long long get_phase_ns[GET_PHASES];
+static unsigned long long get_phase_calls[GET_PHASES];
+static unsigned long long get_phase_totals[3][GET_PHASES];
+static unsigned long long get_phase_call_totals[3][GET_PHASES];
+static unsigned long long get_phase_requests[3];
+static unsigned long long get_phase_other_ns[3];
+
+extern "C" void measure_get_phase_begin(int phase) {
+  if (measure_time_active && phase >= 0 && phase < GET_PHASES)
+    clock_gettime(CLOCK_MONOTONIC, &get_phase_start);
+}
+
+extern "C" void measure_get_phase_end(int phase) {
+  if (!measure_time_active || phase < 0 || phase >= GET_PHASES) return;
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  get_phase_ns[phase] += (unsigned long long)(now.tv_sec - get_phase_start.tv_sec)
+      * 1000000000ULL + now.tv_nsec - get_phase_start.tv_nsec;
+  get_phase_calls[phase]++;
+}
+
 typedef enum latency_source_t {
   LATENCY_SOURCE_DPU,
   LATENCY_SOURCE_SERVER,
@@ -137,16 +160,28 @@ static const char *latency_source_name(latency_source_t source) {
 static void print_overall_p99_source(void) {
 
   unsigned long total_count= dpu_resp_count + server_resp_count + miss_forwarding_resp_count;
+  if (total_count == 0) {
+    return;
+  }
 
   //latency들 다 모을 배열 생성
   latency_sample_st *all_latencies= (latency_sample_st *)malloc(total_count * sizeof(latency_sample_st));
+  if (all_latencies == NULL) {
+    return;
+  }
 
   unsigned long offset= 0;
-  memcpy(all_latencies + offset, dpu_latency_list, dpu_resp_count * sizeof(latency_sample_st));
+  if (dpu_resp_count > 0) {
+    memcpy(all_latencies + offset, dpu_latency_list, dpu_resp_count * sizeof(latency_sample_st));
+  }
   offset+= dpu_resp_count;
-  memcpy(all_latencies + offset, server_latency_list, server_resp_count * sizeof(latency_sample_st));
+  if (server_resp_count > 0) {
+    memcpy(all_latencies + offset, server_latency_list, server_resp_count * sizeof(latency_sample_st));
+  }
   offset+= server_resp_count;
-  memcpy(all_latencies + offset, miss_forwarding_latency_list, miss_forwarding_resp_count * sizeof(latency_sample_st));
+  if (miss_forwarding_resp_count > 0) {
+    memcpy(all_latencies + offset, miss_forwarding_latency_list, miss_forwarding_resp_count * sizeof(latency_sample_st));
+  }
 
   //정렬
   qsort(all_latencies, total_count, sizeof(latency_sample_st), compare_latency);
@@ -184,6 +219,10 @@ static void print_latency_summary(const char *name, const latency_sample_st *lat
 }
 
 extern "C" __attribute__((visibility("default"))) void measure_latency_reset(void) {
+  memset(get_phase_totals, 0, sizeof(get_phase_totals));
+  memset(get_phase_call_totals, 0, sizeof(get_phase_call_totals));
+  memset(get_phase_requests, 0, sizeof(get_phase_requests));
+  memset(get_phase_other_ns, 0, sizeof(get_phase_other_ns));
   all_resp_time= 0;
   all_resp_count= 0;
   dpu_resp_time= 0;
@@ -212,6 +251,8 @@ extern "C" __attribute__((visibility("default"))) void get_wait_set_expected_ran
 
 //시간 기록 시작
 extern "C" void measure_latency_start(void) {
+  memset(get_phase_ns, 0, sizeof(get_phase_ns));
+  memset(get_phase_calls, 0, sizeof(get_phase_calls));
   clock_gettime(CLOCK_MONOTONIC, &wait_start);
   measure_time_active= true;
 }
@@ -226,6 +267,21 @@ extern "C" void measure_latency_end(int rank) {
   elapsed_ns= client_elapsed_ns(&wait_start, &wait_end);
   all_resp_time+= elapsed_ns; //총 기다린 모든 시간
   all_resp_count++;
+  int route = -1;
+  if (expected_response_rank == 0 && rank == 0) route = 0;
+  else if (expected_response_rank == 1 && rank == 1) route = 1;
+  else if (expected_response_rank == 0 && rank == 1) route = 2;
+  if (route >= 0) {
+    unsigned long long measured_ns = 0;
+    get_phase_requests[route]++;
+    for (int phase = 0; phase < GET_PHASES; phase++) {
+      get_phase_totals[route][phase] += get_phase_ns[phase];
+      get_phase_call_totals[route][phase] += get_phase_calls[phase];
+      measured_ns += get_phase_ns[phase];
+    }
+    if (elapsed_ns >= measured_ns)
+      get_phase_other_ns[route] += elapsed_ns - measured_ns;
+  }
   //DPU에 보내고, DPU가 잘 응답한 경우
   if (expected_response_rank == 0 && rank == 0) {
     save_latency(&dpu_latency_list, &dpu_latency_capacity, dpu_resp_count, elapsed_ns, LATENCY_SOURCE_DPU);
@@ -251,6 +307,23 @@ extern "C" __attribute__((visibility("default"))) void measure_latency_print(voi
   MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 
   printf("[client_get_wait_response] count=%lu total_time=%lu avg_time=%lu\n", all_resp_count, all_resp_time, all_resp_count ? all_resp_time / all_resp_count : 0);
+  printf("[CLIENT GET ROUTES] rank=%d dpu_requests=%lu dpu_hit=%lu forwarding=%lu direct_server=%lu\n",
+         rank, dpu_resp_count + miss_forwarding_resp_count, dpu_resp_count,
+         miss_forwarding_resp_count, server_resp_count);
+  const char *routes[] = {"dpu_hit", "server", "forwarding"};
+  const char *phases[] = {"send", "probe", "batch", "invalidate", "recv"};
+  for (int route = 0; route < 3; route++) {
+    printf("[CLIENT GET PHASES] rank=%d route=%s count=%llu", rank,
+           routes[route], get_phase_requests[route]);
+    for (int phase = 0; phase < GET_PHASES; phase++) {
+      printf(" %s_ns=%llu %s_calls=%llu %s_avg_per_get_ns=%.2f",
+             phases[phase], get_phase_totals[route][phase],
+             phases[phase], get_phase_call_totals[route][phase], phases[phase],
+             get_phase_requests[route] ? (double)get_phase_totals[route][phase]
+                 / get_phase_requests[route] : 0.0);
+    }
+    printf(" other_ns=%llu\n", get_phase_other_ns[route]);
+  }
   print_latency_summary("dpu_latency", dpu_latency_list, dpu_resp_count, dpu_resp_time);
   print_latency_summary("server_latency", server_latency_list, server_resp_count, server_resp_time);
   print_latency_summary("miss_forwarding_latency", miss_forwarding_latency_list, miss_forwarding_resp_count, miss_forwarding_resp_time);
@@ -575,7 +648,6 @@ static bool io_flush(memcached_instance_st* instance, const bool with_flush, mem
     int rank;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     MPI_Comm_size(MPI_COMM_WORLD, &size);
-    int client_size = size/2;
     ssize_t mpi_sent_length = 0;
 
     char first = local_write_ptr[0];
@@ -781,7 +853,6 @@ static memcached_return_t _io_fill_with_status(memcached_instance_st* instance, 
     MPI_Status mpi_recv_status;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     MPI_Comm_size(MPI_COMM_WORLD, &size);
-    int client_size = size/2;
 
   #endif
   do

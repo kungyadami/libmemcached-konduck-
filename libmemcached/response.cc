@@ -39,14 +39,224 @@
 #include <libmemcached/string.hpp>
 #include <mpi.h>
 #include <time.h>
+#include <vector>
 
 #define DPU_RANK 0
+#ifndef ENABLE_GET_NOTICE_TIMING
+#define ENABLE_GET_NOTICE_TIMING 0
+#endif
+
+#if ENABLE_GET_NOTICE_TIMING
+struct get_notice_stats {
+    unsigned long long messages, keys, recv_ns, process_ns;
+};
+struct get_notice_scope {
+    bool active;
+    int target_rank, response_rank;
+    get_notice_stats notices[2];
+    unsigned long long batch_recv_ns, batch_keys;
+};
+static thread_local get_notice_scope get_notices = {};
+static thread_local get_notice_stats notice_totals[3][2] = {};
+static thread_local unsigned long long notice_get_counts[3] = {};
+static thread_local unsigned long long notified_get_counts[3] = {};
+
+static unsigned long long notice_elapsed_ns(const timespec &start, const timespec &end) {
+    return (unsigned long long)((end.tv_sec - start.tv_sec) * 1000000000LL
+        + end.tv_nsec - start.tv_nsec);
+}
+
+static void record_get_notice(int type, unsigned long long keys,
+                              unsigned long long total_ns, unsigned long long recv_ns) {
+    get_notice_stats &stats = get_notices.notices[type];
+    stats.messages++;
+    stats.keys += keys;
+    stats.recv_ns += recv_ns;
+    stats.process_ns += total_ns - recv_ns;
+}
+#endif
+
+extern "C" LIBMEMCACHED_API void memcached_reset_get_notice_timing(void) {
+#if ENABLE_GET_NOTICE_TIMING
+    get_notices = {};
+    memset(notice_totals, 0, sizeof(notice_totals));
+    memset(notice_get_counts, 0, sizeof(notice_get_counts));
+    memset(notified_get_counts, 0, sizeof(notified_get_counts));
+#endif
+}
+
+extern "C" LIBMEMCACHED_API void memcached_notice_wait_begin(int target_rank) {
+#if ENABLE_GET_NOTICE_TIMING
+    get_notices = {};
+    get_notices.active = true;
+    get_notices.target_rank = target_rank;
+    get_notices.response_rank = -1;
+#else
+    (void)target_rank;
+#endif
+}
+
+extern "C" LIBMEMCACHED_API void memcached_notice_wait_end(void) {
+#if ENABLE_GET_NOTICE_TIMING
+    if (!get_notices.active) return;
+    if (get_notices.response_rank >= 0) {
+        int group = get_notices.target_rank == DPU_RANK
+            ? (get_notices.response_rank == DPU_RANK ? 0 : 2) : 1;
+        notice_get_counts[group]++;
+        if (get_notices.notices[0].messages || get_notices.notices[1].messages)
+            notified_get_counts[group]++;
+        for (int type = 0; type < 2; type++) {
+            get_notice_stats &total = notice_totals[group][type];
+            const get_notice_stats &one = get_notices.notices[type];
+            total.messages += one.messages;
+            total.keys += one.keys;
+            total.recv_ns += one.recv_ns;
+            total.process_ns += one.process_ns;
+        }
+    }
+    get_notices.active = false;
+#endif
+}
+
+extern "C" LIBMEMCACHED_API void memcached_print_get_notice_timing(int rank) {
+#if ENABLE_GET_NOTICE_TIMING
+    const char *paths[] = {"dpu_hit", "server", "forwarding"};
+    const char *types[] = {"batch", "invalidate"};
+    for (int group = 0; group < 3; group++) {
+        printf("[CLIENT GET NOTICE] rank=%d path=%s gets=%llu notified_gets=%llu\n",
+            rank, paths[group], notice_get_counts[group], notified_get_counts[group]);
+        for (int type = 0; type < 2; type++) {
+            const get_notice_stats &stats = notice_totals[group][type];
+            unsigned long long total = stats.recv_ns + stats.process_ns;
+            printf("[CLIENT GET NOTICE TIME] rank=%d path=%s type=%s messages=%llu keys=%llu recv_ns=%llu process_ns=%llu total_ns=%llu avg_notice_ns=%.2f\n",
+                rank, paths[group], types[type], stats.messages, stats.keys,
+                stats.recv_ns, stats.process_ns, total,
+                stats.messages ? (double)total / stats.messages : 0.0);
+        }
+    }
+#else
+    (void)rank;
+#endif
+}
+
+#define ENABLE_CACHE_BATCH_TIMING 0
+#if ENABLE_CACHE_BATCH_TIMING
+static unsigned long long cache_batch_calls = 0;
+static unsigned long long cache_batch_keys = 0;
+static unsigned long long cache_batch_register_ns = 0;
+#endif
+
+extern "C" LIBMEMCACHED_API void memcached_print_cache_batch_timing(int rank) {
+#if ENABLE_CACHE_BATCH_TIMING
+    double average_batch_ns = 0.0;
+    double average_key_ns = 0.0;
+    if (cache_batch_calls > 0) {
+        average_batch_ns = (double)cache_batch_register_ns / cache_batch_calls;
+    }
+    if (cache_batch_keys > 0) {
+        average_key_ns = (double)cache_batch_register_ns / cache_batch_keys;
+    }
+    printf("[CLIENT BATCH REGISTER] rank=%d batches=%llu keys=%llu total_ns=%llu avg_batch_ns=%.2f avg_key_ns=%.2f\n",
+        rank, cache_batch_calls, cache_batch_keys, cache_batch_register_ns,
+        average_batch_ns, average_key_ns);
+#else
+    (void)rank;
+#endif
+}
 
 extern "C" void measure_latency_end(int source_rank);
+extern "C" void measure_get_phase_begin(int phase);
+extern "C" void measure_get_phase_end(int phase);
 extern "C" void measure_latency_start(void);
 
 //DPU LRU Eviction으로 인한 Client측의 Lookup table 삭제 처리가 필요
 static void (*evict_handler)(const char *, size_t) = NULL;
+static void (*cache_handler)(const char *, size_t) = NULL;
+
+extern "C" LIBMEMCACHED_API void memcached_set_cache_handler(void (*handler)(const char *, size_t)) {
+    cache_handler = handler;
+}
+
+extern "C" LIBMEMCACHED_API memcached_return_t memcached_receive_cache_batch(MPI_Status *status) {
+    int bytes = 0;
+    MPI_Get_count(status, MPI_BYTE, &bytes);
+    int first_server = dpu_size;
+    bool from_server = status->MPI_SOURCE >= first_server &&
+        status->MPI_SOURCE < first_server + server_size;
+    if ((status->MPI_SOURCE != DPU_RANK && !from_server) || status->MPI_TAG != CACHE_BATCH_NOTICE_TAG ||
+        bytes < (int)sizeof(uint32_t)) {
+        return MEMCACHED_PROTOCOL_ERROR;
+    }
+    static thread_local std::vector<unsigned char> message;
+    if (message.size() < (size_t)bytes) {
+        message.resize(bytes);
+    }
+#if ENABLE_GET_NOTICE_TIMING
+    timespec notice_recv_start, notice_recv_end;
+    if (get_notices.active) clock_gettime(CLOCK_MONOTONIC, &notice_recv_start);
+#endif
+    int error = MPI_Recv(message.data(), bytes, MPI_BYTE, status->MPI_SOURCE,
+        status->MPI_TAG, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+#if ENABLE_GET_NOTICE_TIMING
+    if (get_notices.active) {
+        clock_gettime(CLOCK_MONOTONIC, &notice_recv_end);
+        get_notices.batch_recv_ns = notice_elapsed_ns(notice_recv_start, notice_recv_end);
+    }
+#endif
+    if (error != MPI_SUCCESS) return MEMCACHED_UNKNOWN_READ_FAILURE;
+    uint32_t count;
+    memcpy(&count, message.data(), sizeof(count));
+    const uint32_t packed_flag = UINT32_C(0x80000000);
+    bool packed = (count & packed_flag) != 0;
+    count &= ~packed_flag;
+#if ENABLE_GET_NOTICE_TIMING
+    if (get_notices.active) get_notices.batch_keys = count;
+#endif
+    size_t minimum_entry = packed ? sizeof(uint16_t) + 1 : sizeof(evict_req_t);
+    if (count > ((size_t)bytes - sizeof(count)) / minimum_entry) {
+        return MEMCACHED_PROTOCOL_ERROR;
+    }
+    size_t offset = sizeof(count);
+    for (uint32_t i = 0; i < count; i++) {
+        if ((size_t)bytes - offset < sizeof(uint16_t)) {
+            return MEMCACHED_PROTOCOL_ERROR;
+        }
+        uint16_t length;
+        memcpy(&length, message.data() + offset, sizeof(length));
+        offset += sizeof(length);
+        if (length == 0 || length > sizeof(((evict_req_t *)0)->key) ||
+            length > (size_t)bytes - offset) {
+            return MEMCACHED_PROTOCOL_ERROR;
+        }
+        offset += packed ? length : sizeof(evict_req_t) - sizeof(length);
+    }
+    if (packed && offset != (size_t)bytes) {
+        return MEMCACHED_PROTOCOL_ERROR;
+    }
+    if (cache_handler == NULL) return MEMCACHED_SUCCESS;
+#if ENABLE_CACHE_BATCH_TIMING
+    struct timespec register_start, register_end;
+    clock_gettime(CLOCK_MONOTONIC, &register_start);
+#endif
+    offset = sizeof(count);
+    for (uint32_t i = 0; i < count; i++) {
+        uint16_t length;
+        memcpy(&length, message.data() + offset, sizeof(length));
+        offset += sizeof(length);
+        cache_handler((const char *)message.data() + offset, length);
+        offset += packed ? length : sizeof(evict_req_t) - sizeof(length);
+    }
+#if ENABLE_CACHE_BATCH_TIMING
+    clock_gettime(CLOCK_MONOTONIC, &register_end);
+    long long elapsed_ns =
+        (long long)(register_end.tv_sec - register_start.tv_sec) * 1000000000LL
+        + (long long)(register_end.tv_nsec - register_start.tv_nsec);
+    cache_batch_register_ns += (unsigned long long)elapsed_ns;
+    cache_batch_calls++;
+    cache_batch_keys += count;
+#endif
+    return MEMCACHED_SUCCESS;
+}
 
 extern "C" LIBMEMCACHED_API void memcached_set_evict_handler( void (*handler)(const char *, size_t)) {
     evict_handler = handler;
@@ -260,16 +470,29 @@ static memcached_return_t get_binary_value_fetch(memcached_instance_st* instance
     return memcached_set_error(*instance, MEMCACHED_UNKNOWN_READ_FAILURE, MEMCACHED_AT);
   }
 
+  measure_get_phase_begin(4); // GET response Recv
   int err = MPI_Recv(&resp, sizeof(resp), MPI_BYTE, status->MPI_SOURCE, status->MPI_TAG, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
-  measure_latency_end(status->MPI_SOURCE);
+  measure_get_phase_end(4);
+  
 
   if (err != MPI_SUCCESS) {
     return memcached_set_error(*instance, MEMCACHED_UNKNOWN_READ_FAILURE, MEMCACHED_AT);
   }
 
+  measure_latency_end(status->MPI_SOURCE);
+
   if (resp.result != BIN_VALUE) { //만약 응답 구조체에 result값이 VALUE값이 아닌 다른 변수면 그냥 END
+    // printf("resp.result : %d | status->MPI_SOURCE : %d | MPI_TAG : %d\n", resp.result, status->MPI_SOURCE, status->MPI_TAG);
+    // printf("resp.key : %*.s\n", resp.key_len, resp.key);
+    // printf("resp.val : %*.s\n", resp.value_len, resp.value);
+
+    
     return MEMCACHED_END;
   }
+
+#if ENABLE_GET_NOTICE_TIMING
+  if (get_notices.active) get_notices.response_rank = status->MPI_SOURCE;
+#endif
 
   memcached_result_reset(result); //응답 메세지에 있는 결과값들 받아낼 result 변수 초기화
 
@@ -346,7 +569,32 @@ size_t total_read;
 
   //MPI_Probe로 메세지 받기 시작
 while (instance->read_buffer_length == 0){
-    MPI_Probe(MPI_ANY_SOURCE, MPI_ANY_TAG, MPI_COMM_WORLD, &mpi_status);
+    measure_get_phase_begin(1); // Probe, including waits for notices
+    int probe_error = MPI_Probe(MPI_ANY_SOURCE, MPI_ANY_TAG,
+                                MPI_COMM_WORLD, &mpi_status);
+    measure_get_phase_end(1);
+    if (probe_error != MPI_SUCCESS) return MEMCACHED_UNKNOWN_READ_FAILURE;
+    if (mpi_status.MPI_TAG == CACHE_BATCH_NOTICE_TAG) {
+        measure_get_phase_begin(2); // Batch receive and CBF registration
+#if ENABLE_GET_NOTICE_TIMING
+        timespec notice_start, notice_end;
+        if (get_notices.active) {
+            get_notices.batch_recv_ns = get_notices.batch_keys = 0;
+            clock_gettime(CLOCK_MONOTONIC, &notice_start);
+        }
+#endif
+        memcached_return_t batch_rc = memcached_receive_cache_batch(&mpi_status);
+        measure_get_phase_end(2);
+        if (batch_rc != MEMCACHED_SUCCESS) return batch_rc;
+#if ENABLE_GET_NOTICE_TIMING
+        if (get_notices.active) {
+            clock_gettime(CLOCK_MONOTONIC, &notice_end);
+            record_get_notice(0, get_notices.batch_keys,
+                notice_elapsed_ns(notice_start, notice_end), get_notices.batch_recv_ns);
+        }
+#endif
+        continue;
+    }
     if (mpi_status.MPI_TAG == GET_RESP_TAG) {
         //printf("MPI_Probe, mpi_status.MPI_TAG : %d\n", mpi_status.MPI_TAG);
         return get_binary_value_fetch(instance, result, &mpi_status);
@@ -357,13 +605,25 @@ while (instance->read_buffer_length == 0){
     }
 
 if(mpi_status.MPI_TAG == EVICT_REQ_TAG) {
+        measure_get_phase_begin(3); // Invalidation receive and CBF deletion
+#if ENABLE_GET_NOTICE_TIMING
+        timespec notice_start, notice_recv_start, notice_recv_end, notice_end;
+        if (get_notices.active) clock_gettime(CLOCK_MONOTONIC, &notice_start);
+#endif
         evict_req_t resp;
         int count = 0;
 
         //앞전에 textual_read_one_response에서 MPI_Probe 후 여기서 마저 Recv 진행
         MPI_Get_count(&mpi_status, MPI_BYTE, &count);
 
+#if ENABLE_GET_NOTICE_TIMING
+        if (get_notices.active) clock_gettime(CLOCK_MONOTONIC, &notice_recv_start);
+#endif
         int err = MPI_Recv(&resp, sizeof(resp), MPI_BYTE, mpi_status.MPI_SOURCE, mpi_status.MPI_TAG, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+#if ENABLE_GET_NOTICE_TIMING
+        if (get_notices.active) clock_gettime(CLOCK_MONOTONIC, &notice_recv_end);
+#endif
+        if (err != MPI_SUCCESS) return MEMCACHED_UNKNOWN_READ_FAILURE;
 
         if (resp.key_len == 0 || resp.key_len > sizeof(resp.key)) {
             return MEMCACHED_PROTOCOL_ERROR;
@@ -372,6 +632,14 @@ if(mpi_status.MPI_TAG == EVICT_REQ_TAG) {
         if (evict_handler != NULL) {
           evict_handler(resp.key, resp.key_len);
         }
+        measure_get_phase_end(3);
+#if ENABLE_GET_NOTICE_TIMING
+        if (get_notices.active) {
+            clock_gettime(CLOCK_MONOTONIC, &notice_end);
+            record_get_notice(1, 1, notice_elapsed_ns(notice_start, notice_end),
+                notice_elapsed_ns(notice_recv_start, notice_recv_end));
+        }
+#endif
         continue;
     }
 

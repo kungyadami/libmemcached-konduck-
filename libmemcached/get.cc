@@ -40,6 +40,9 @@
 #include <time.h>
 
 extern "C" void measure_latency_start(void);
+extern "C" void measure_get_phase_begin(int phase);
+extern "C" void measure_get_phase_end(int phase);
+extern "C" void get_wait_set_expected_rank(int rank);
 
 /*
   What happens if no servers exist?
@@ -295,12 +298,11 @@ static memcached_return_t __mget_by_key_real(memcached_st *ptr,
     if (is_group_key_set){
         server_key= master_server_key;
     }else{
-        int size;
-        MPI_Comm_size(MPI_COMM_WORLD, &size);
-        int server_size = size/2;
+        // int size;
+        // MPI_Comm_size(MPI_COMM_WORLD, &size);
         server_key= memcached_generate_hash_with_redistribution(ptr, keys[x], key_length[x]);
-        uint32_t hash =  libhashkit_murmur3(keys[x], key_length[x]); //해시 계산
-        target_server = (hash % dpu_rank_count());
+        // uint32_t hash =  libhashkit_murmur3(keys[x], key_length[x]); //해시 계산
+        // target_server = (hash % dpu_size);
     }
 
     memcached_instance_st* instance= memcached_instance_fetch(ptr, server_key);
@@ -757,11 +759,10 @@ static memcached_return_t memcached_mpi_get_direct(Memcached *ptr,
                                                    size_t key_length)
 {
 #if ENABLE_MPI_FUNCTIONS
-  int rank;
+  int rank= memcached_cached_client_rank();
   client_bin_get_req_t req;
   memset(&req, 0, sizeof(req));
   target_server = ptr->target_rank;
-  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
 
   if (key_length == 0 || key_length > sizeof(req.key)) {
     return memcached_set_error(*instance, MEMCACHED_WRITE_FAILURE, MEMCACHED_AT,
@@ -777,7 +778,12 @@ static memcached_return_t memcached_mpi_get_direct(Memcached *ptr,
   memcpy(req.key, key, key_length);
 
   //printf("보내긴 보냄\n");
+  get_wait_set_expected_rank(target_server);
+  // Request latency is measured at the client API boundary in this experiment.
+  // measure_latency_start();
+  measure_get_phase_begin(0); // Send
   int err = MPI_Send(&req, sizeof(req), MPI_BYTE, target_server, GET_REQ_TAG, MPI_COMM_WORLD);
+  measure_get_phase_end(0);
 
   if (err != MPI_SUCCESS) {
     //printf("설마 error??\n");
